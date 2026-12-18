@@ -60,17 +60,95 @@ struct Draft {
         return Reading(percent:p,reset:end,at:now)
     }
 }
+struct Periods: Codable, Equatable {
+    var five: Reading?
+    var week: Reading?
+}
+
+struct ModelGroup: Codable, Equatable {
+    var name: String
+    var records = Array(repeating: Periods(), count: 4)
+}
+
+struct NotebookData: Codable, Equatable {
+    var version = 2
+    var names: [String]
+    var groups: [ModelGroup]
+    var selected = 0
+
+    init(legacy: [Account] = Book.empty) {
+        names = legacy.map(\.name)
+        groups = ["Gemini", "Claude", "GPT"].map { ModelGroup(name: $0) }
+        groups[0].records = legacy.map { Periods(five: $0.five, week: $0.week) }
+    }
+
+    var accounts: [Account] {
+        get {
+            zip(names, groups[selected].records).map { name, values in
+                Account(name: name, five: values.five, week: values.week)
+            }
+        }
+        set {
+            names = newValue.map(\.name)
+            groups[selected].records = newValue.map { Periods(five: $0.five, week: $0.week) }
+        }
+    }
+
+    var current: String { groups[selected].name }
+
+    mutating func setGroup(_ raw: String, adding: Bool) throws {
+        let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...32).contains(title.count), !title.contains(where: { $0.isNewline }) else {
+            throw Issue.input("模型组名称请填 1 至 32 个字符。")
+        }
+        guard !groups.enumerated().contains(where: {
+            (adding || $0.offset != selected) && $0.element.name.caseInsensitiveCompare(title) == .orderedSame
+        }) else { throw Issue.input("这个模型组已存在，请换一个名称。") }
+        if adding {
+            groups.append(ModelGroup(name: title))
+            selected = groups.count - 1
+        } else {
+            groups[selected].name = title
+        }
+    }
+
+    mutating func removeSelected() throws {
+        guard groups.count > 1 else {throw Issue.input("至少保留一个模型组。")}
+        groups.remove(at: selected)
+        selected = min(groups.count - 1, selected)
+    }
+
+    func validate() throws {
+        guard version == 2, names.count == 4, groups.indices.contains(selected),
+              Set(groups.map { $0.name.lowercased() }).count == groups.count,
+              groups.allSatisfy({ group in
+                  !group.name.isEmpty && group.records.count == 4 && group.records.allSatisfy { row in
+                      [row.five, row.week].compactMap { $0 }.allSatisfy { (0...100).contains($0.percent) }
+                  }
+              }) else { throw Issue.input("记录文件格式不正确。") }
+    }
+}
+
 struct Book {
     static var empty: [Account] { ["A","B","C","D"].map{ Account(name:"账号 "+$0) } }
     let file:URL
-    func load() throws -> [Account] {
-        guard FileManager.default.fileExists(atPath:file.path) else{return Self.empty}
-        let data=try JSONDecoder().decode([Account].self,from:Data(contentsOf:file))
-        guard data.count==4 && data.allSatisfy({item in [item.five,item.week].compactMap{$0}.allSatisfy{(0...100).contains($0.percent)} }) else {throw Issue.input("记录文件格式不正确。")}
+    var currentFile:URL { file.deletingPathExtension().appendingPathExtension("v2.json") }
+
+    func load() throws -> NotebookData {
+        if FileManager.default.fileExists(atPath:currentFile.path) {
+            let data=try JSONDecoder().decode(NotebookData.self, from:Data(contentsOf:currentFile))
+            try data.validate()
+            return data
+        }
+        guard FileManager.default.fileExists(atPath:file.path) else {return NotebookData()}
+        let legacy=try JSONDecoder().decode([Account].self,from:Data(contentsOf:file))
+        let data=NotebookData(legacy:legacy)
+        try save(data)
         return data
     }
-    func save(_ records:[Account]) throws {
-        try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-        try JSONEncoder().encode(records).write(to:file,options:.atomic)
+    func save(_ records:NotebookData) throws {
+        try records.validate()
+        try FileManager.default.createDirectory(at:currentFile.deletingLastPathComponent(),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        try JSONEncoder().encode(records).write(to:currentFile,options:.atomic)
     }
 }

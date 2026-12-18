@@ -12,7 +12,8 @@ func stamp(_ d:Date?) -> String {
 }
 @MainActor final class Store:ObservableObject {
     @Published var refreshDate=Date()
-    @Published var items=Book.empty
+    @Published private(set) var data=NotebookData()
+    var items:[Account] { data.accounts }
     var onEditChange: ((Bool)->Void)?
     @Published var editing:Int? {didSet{onEditChange?(editing != nil)}}
     @Published var error=""
@@ -33,6 +34,7 @@ func stamp(_ d:Date?) -> String {
             let name=try validAlias(alias ?? items[i].name,at:i)
             let image=try imageProvider()
             let time=observed ?? Date()
+            let target=data.selected
             scanning=i
             Task {
                 defer {scanning=nil}
@@ -40,13 +42,14 @@ func stamp(_ d:Date?) -> String {
                     let pair=try await Task.detached(priority:.userInitiated){
                         try QuotaParser.parse(Screenshot.words(image),now:time)
                     }.value
+                    guard data.selected==target else {self.error="模型组已切换，请重新识别。";return}
                     var next=items
                     next[i].name=name
                     next[i].five=pair.five
                     next[i].week=pair.week
                     store(next)
                     if error.isEmpty {
-                        notice="已保存至 "+items[i].name+" · 截图记录于 "+stamp(time)
+                        notice="已保存至 "+data.current+" · "+items[i].name+" · 截图记录于 "+stamp(time)
                     }
                 } catch {
                     self.error=error.localizedDescription
@@ -60,16 +63,55 @@ func stamp(_ d:Date?) -> String {
             }
         } catch {self.error=error.localizedDescription}
     }
-    @Published var undo:[Account]?
+    @Published private(set) var undo:NotebookData?
+    @Published var managing:GroupAction? { didSet {onEditChange?(managing != nil || editing != nil)} }
     let book:Book
     init(book:Book=Book(file:FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("QuotaNotebook/records.json"))){
         self.book=book
-        do {items=try book.load()} catch {locked=true;self.error="读取记录失败，已停止写入以保护原数据。"}
+        do {data=try book.load()} catch {locked=true;self.error="读取记录失败，已停止写入以保护原数据。"}
     }
-    func store(_ next:[Account],revert:Bool=false){
+    var canSwitch: Bool { !locked && editing == nil && scanning == nil && managing == nil }
+    func select(_ index:Int) {
+        guard canSwitch, data.groups.indices.contains(index), data.selected != index else{return}
+        var next=data
+        next.selected=index
         do {
             try book.save(next)
-            selection=nil;notice=revert ? "已撤销上次保存" : "";undo=revert ? nil : items;items=next;editing=nil;error=""
+            data=next;error="";notice=""
+        } catch {self.error="无法保存标签选择，请检查磁盘空间。"}
+    }
+    func changeGroup(_ action:GroupAction, title:String="") {
+        guard scanning == nil, editing == nil, !locked else{return}
+        var next=data
+        do {
+            switch action {
+            case .add: try next.setGroup(title,adding:true)
+            case .rename: try next.setGroup(title,adding:false)
+            case .remove: try next.removeSelected()
+            }
+            commit(next)
+        } catch {self.error=error.localizedDescription}
+    }
+    func restore() {
+        guard let undo,canSwitch else{return}
+        commit(undo,revert:true)
+    }
+    func store(_ next:[Account]){
+        var updated=data
+        updated.accounts=next
+        commit(updated)
+    }
+    private func commit(_ next:NotebookData,revert:Bool=false){
+        guard !locked else{return}
+        do {
+            try book.save(next)
+            selection=nil
+            notice=revert ? "已撤销上次保存" : ""
+            undo=revert ? nil : data
+            data=next
+            editing=nil
+            managing=nil
+            error=""
         } catch {self.error="未能写入本地记录，请检查磁盘空间。"}
     }
 }
@@ -183,10 +225,10 @@ struct Editor:View {
     var body:some View{
         VStack(alignment:.leading,spacing:10){
             HStack{
-                Text("记录额度").font(.title2.bold())
+                Text(store.data.current+" · 记录额度").font(.title2.bold()).lineLimit(1).help(store.data.current)
                 Spacer()
                 Text("账号名或邮箱").foregroundStyle(.secondary)
-                TextField("账号名或完整 Google 邮箱",text:$name).frame(width:338).focused($focus,equals:0)
+                TextField("账号名或完整 Google 邮箱",text:$name).frame(width:290).focused($focus,equals:0)
             }
             ImageImport(store:store,index:index,alias:name)
             HStack{
@@ -196,7 +238,7 @@ struct Editor:View {
             fields("Weekly · 每周",$week,3,.teal)
             VStack(alignment:.leading,spacing:6){
                 Text("倒计时可填 2h15m、3天6时 或 0:45。留空保留未到期时间，填 - 清除。")
-                Text("删除百分比并留空倒计时可清除该项。只填写额度数字，无需登录。")
+                Text("账号名在所有模型组中共用。删除百分比并留空倒计时，只清除当前模型组的这一项。")
             }.font(.system(size:12)).foregroundStyle(.secondary)
             Toggle("两项都已核对，同时更新记录时间",isOn:$confirm)
             Spacer(minLength:0)
@@ -218,9 +260,39 @@ struct Editor:View {
 }
 struct Dashboard:View {
     @ObservedObject var store:Store
+    func accountRow(_ i:Int,now:Date)->some View {
+        let item=store.items[i]
+        let label="截图识别并保存至"+store.data.current+" · "+item.name
+        return HStack(spacing:7) {
+            Button{store.error="";store.notice="";store.editing=i} label:{
+                Row(index:i,item:item,now:max(now,Date()))
+            }.buttonStyle(.plain)
+            Button{store.scan(i)} label:{
+                VStack(spacing:5){
+                    if store.scanning==i {ProgressView().controlSize(.small)}
+                    else {Image(systemName:"text.viewfinder").font(.system(size:20,weight:.medium))}
+                    Text(store.scanning==i ? "识别中" : "识别").font(.system(size:11,weight:.medium))
+                }.frame(width:54,height:80).foregroundStyle(iris).background(iris.opacity(0.1),in:RoundedRectangle(cornerRadius:13)).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(label).accessibilityLabel(label)
+        }.disabled(store.locked || store.scanning != nil)
+    }
+    var accountRows:some View {
+        let resets=store.items.flatMap{[$0.five?.reset,$0.week?.reset]}.compactMap{$0}
+        return TimelineView(QuotaSchedule(resets:resets)){ctx in
+            VStack(spacing:8){
+                ForEach(0..<4,id:\.self){i in
+                    accountRow(i,now:ctx.date)
+                }
+            }
+        }
+        .id(resets + [store.refreshDate])
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didWakeNotification)){ _ in store.refreshDate=Date() }
+        .onReceive(NotificationCenter.default.publisher(for:.NSSystemClockDidChange)){ _ in store.refreshDate=Date() }
+    }
     var body:some View {
         Group{
-            if let i=store.editing {Editor(store,i).id(i)}
+            if let mode=store.managing {GroupEditor(store:store,mode:mode)}
+            else if let i=store.editing {Editor(store,i).id(i)}
             else {
                 VStack(alignment:.leading,spacing:10){
                     HStack{
@@ -228,36 +300,16 @@ struct Dashboard:View {
                         Text("额度本").font(.system(size:21,weight:.bold))
                         Text("离线记录").font(.caption.weight(.medium)).padding(.horizontal,7).padding(.vertical,4).foregroundStyle(.teal).background(.teal.opacity(0.11),in:Capsule())
                         Spacer()
-                        if let old=store.undo{Button("撤销上次保存"){store.store(old,revert:true)}.buttonStyle(.link).disabled(store.scanning != nil)}
+                        if store.undo != nil {Button("撤销上次保存"){store.restore()}.buttonStyle(.link).disabled(store.scanning != nil)}
                         Button{NSApp.terminate(nil)} label:{Image(systemName:"power").frame(width:24,height:24)}.buttonStyle(.plain).help("退出额度本").accessibilityLabel("退出额度本")
                     }
+                    GroupBar(store:store)
                     HStack(spacing:18){
                         Text("账号").padding(.leading,12)
                         Spacer()
                         Text("截图").frame(width:54)
                     }.font(.system(size:12,weight:.medium)).foregroundStyle(.secondary).padding(.top,4)
-                    let resets=store.items.flatMap{[$0.five?.reset,$0.week?.reset]}.compactMap{$0}
-                    TimelineView(QuotaSchedule(resets:resets)){ctx in
-                        VStack(spacing:8){
-                            ForEach(0..<4,id:\.self){i in
-                                HStack(spacing:7) {
-                                    Button{store.error="";store.notice="";store.editing=i} label:{
-                                        Row(index:i,item:store.items[i],now:max(ctx.date,Date()))
-                                    }.buttonStyle(.plain)
-                                    Button{store.scan(i)} label:{
-                                        VStack(spacing:5){
-                                            if store.scanning==i {ProgressView().controlSize(.small)}
-                                            else {Image(systemName:"text.viewfinder").font(.system(size:20,weight:.medium))}
-                                            Text(store.scanning==i ? "识别中" : "识别").font(.system(size:11,weight:.medium))
-                                        }.frame(width:54,height:80).foregroundStyle(iris).background(iris.opacity(0.1),in:RoundedRectangle(cornerRadius:13)).contentShape(Rectangle())
-                                    }.buttonStyle(.plain).help("读取剪贴板截图并保存到"+store.items[i].name).accessibilityLabel("截图识别并保存至"+store.items[i].name)
-                                }.disabled(store.locked || store.scanning != nil)
-                            }
-                        }
-                    }
-                    .id(resets + [store.refreshDate])
-                    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didWakeNotification)){ _ in store.refreshDate=Date() }
-                    .onReceive(NotificationCenter.default.publisher(for:.NSSystemClockDidChange)){ _ in store.refreshDate=Date() }
+                    accountRows
                     Spacer(minLength:0)
                     if let i=store.scanning {
                         Text("正在本机识别截图 · "+store.items[i].name).foregroundStyle(iris)
@@ -266,11 +318,11 @@ struct Dashboard:View {
                     } else if !store.notice.isEmpty {
                         Label(store.notice,systemImage:"checkmark.circle.fill").font(.system(size:12)).foregroundStyle(.teal).lineLimit(2)
                     } else {
-                        Text("按 ⌃⇧⌘4 截取一组额度，点对应账号的「识别」自动保存。点账号可选择或拖入图片。").font(.system(size:12)).foregroundStyle(.secondary)
+                        Text("先选模型组，再点账号旁的「识别」保存截图。各组独立记录，账号名共用。").font(.system(size:12)).foregroundStyle(.secondary)
                     }
                 }
             }
-        }.padding(18).frame(width:Layout.width,height:506).background(Color(nsColor:.windowBackgroundColor))
+        }.padding(18).frame(width:Layout.width,height:550).background(Color(nsColor:.windowBackgroundColor))
     }
 }
 @MainActor final class Delegate:NSObject,NSApplicationDelegate {

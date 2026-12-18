@@ -129,7 +129,7 @@ struct ImageImport:View {
             else {Image(systemName:"photo.badge.plus").font(.system(size:22)).foregroundStyle(iris)}
             VStack(alignment:.leading,spacing:4){
                 Text(store.scanning != nil ? "正在本机识别…" : highlighted ? "松开以识别并保存" : "拖入截图或按 ⌘V 粘贴").font(.headline)
-                Text("只截一组 5h 和 Week，识别完整后自动保存。").font(.caption).foregroundStyle(.secondary)
+                Text("截取当前组的 5h 和 Weekly，识别后自动保存。").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             Button("选择图片",action:choose).controlSize(.regular).buttonStyle(.borderedProminent).tint(iris)
@@ -172,7 +172,7 @@ struct SelectQuota:View {
     var body:some View {
         VStack(alignment:.leading,spacing:9){
             Text("框选同一组的 5h 和 Week").font(.title2.bold())
-            Text("拖动鼠标画框，包含两项百分比和重置时间。松开后自动识别，保存到「"+alias+"」。").font(.callout)
+            Text("拖动鼠标画框，包含两项百分比和重置时间。松开后自动识别，保存到「"+store.data.current+" · "+alias+"」。").font(.callout)
             GeometryReader { geo in
                 let scale=min(geo.size.width/CGFloat(source.image.width),geo.size.height/CGFloat(source.image.height))
                 let w=CGFloat(source.image.width)*scale

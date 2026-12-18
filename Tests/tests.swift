@@ -18,14 +18,14 @@ static func main() throws {
     }
     let b=Book(file:URL(fileURLWithPath:".build/tests/test.json"));var items=Book.empty
     var d=Draft(nil);d.value="100%";items[2].five=try d.updated(now,"")
-    try b.save(items);let loaded=try b.load();assert(loaded==items && loaded[2].five?.percent==100)
+    try b.save(NotebookData(legacy:items));let loaded=try b.load().accounts;assert(loaded==items && loaded[2].five?.percent==100)
     let first=now.addingTimeInterval(60), later=now.addingTimeInterval(600)
     let short=Reading(percent:4,reset:first,at:now), week=Reading(percent:29,reset:later,at:now)
     items[0].five=short; items[0].week=week
     items[1].five=Reading(percent:3,reset:nil,at:now)
     items[1].week=Reading(percent:0,reset:first,at:now)
-    try b.save(items)
-    let reopened=try Book(file:b.file).load()
+    try b.save(NotebookData(legacy:items))
+    let reopened=try Book(file:b.file).load().accounts
     assert(reopened[0].five!.displayedPercent(first.addingTimeInterval(-0.01))==4)
     assert(reopened[0].five!.displayedPercent(first)==100 && reopened[0].week!.displayedPercent(first)==29)
     assert(reopened[1].week!.displayedPercent(first)==100 && reopened[1].five!.displayedPercent(first)==3)
